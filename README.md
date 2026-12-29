@@ -4,13 +4,13 @@
   <img src="assets/logo.jpg" alt="Morphix Logo" width="280" />
 </p>
 
-A real-time **OBS Studio Face Swap** video filter and **Remote Face Swap** controller.
+A real-time **Face Swap** preview window for **OBS Studio** with a **Remote Face Swap** controller.
 
 ---
 
 ## What You Need to Install
 
-1. **Python 3.10 – 3.12** (64-bit, matching your OBS Studio architecture)
+1. **Python 3.10 – 3.12** (64-bit)
    - Download from [python.org](https://www.python.org/downloads/)
    - Check **"Add Python to PATH"** during installation.
 2. **OBS Studio** (64-bit)
@@ -25,18 +25,10 @@ A real-time **OBS Studio Face Swap** video filter and **Remote Face Swap** contr
 
 ## Setup & Usage
 
-### 1. OBS Studio Face Swap Filter
-1. Open **OBS Studio**.
-2. Go to **Tools → Scripts → Python Settings** and set the **Python Install Path** to your Python 3.x folder.
-3. In the **Scripts** tab, click **`+`** and select `obs_face_swap.py`.
-4. Right-click your **Video Capture Device** (webcam) source → **Filters** → **`+`** (under *Effect Filters*) → **Python Face Swap**.
-5. In the filter properties, click **Browse** next to **Source Face Image** and choose any `.jpg`, `.png`, or `.webp` image.
-
-### 2. Remote Face Swap Controller
-Run the remote controller from a terminal in this folder (or double-click `Start Face Swap.bat`):
-```bash
-python remotefaceswap.py
-```
+1. Double-click **`Start Face Swap.bat`** to launch the Face Swap preview window.
+2. Open **OBS Studio**.
+3. In your **Sources** panel, click **`+`** → **Window Capture**.
+4. Select the **Face Swap** preview window from the Window dropdown and click **OK**.
 
 ---
 
