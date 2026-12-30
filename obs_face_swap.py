@@ -1633,8 +1633,18 @@ class FaceSwapEngine:
             static_image_mode=False,
             max_num_faces=1,
             refine_landmarks=False,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
+            # Lower thresholds keep tracking alive while the head turns toward
+            # a side profile (0.5/0.5 lost the face around 3/4 view).
+            min_detection_confidence=0.35,
+            min_tracking_confidence=0.30,
+        )
+        # Detector-only fallback used when the tracking graph drops the face on
+        # a strong head turn.  Static mode re-detects from scratch every call.
+        self.face_mesh_static = mp.solutions.face_mesh.FaceMesh(
+            static_image_mode=True,
+            max_num_faces=1,
+            refine_landmarks=False,
+            min_detection_confidence=0.20,
         )
         self.source_mesh = mp.solutions.face_mesh.FaceMesh(
             static_image_mode=True,
@@ -1651,6 +1661,7 @@ class FaceSwapEngine:
         self.src_canon: Optional[np.ndarray] = None
         self.loaded_key: Optional[Tuple[str, int, int]] = None
         self.last_pts: Optional[np.ndarray] = None  # for debug drawing
+        self._last_face_time = 0.0
 
         # --- profile guard state --------------------------------------------
         self.profile_visibility = 1.0
@@ -1920,6 +1931,10 @@ class FaceSwapEngine:
         except Exception:  # noqa: BLE001
             return 0.0, 0.0
 
+    # How long last-known landmarks are reused when face detection drops out
+    # (e.g. while the head is turned fully to the side).
+    FACE_HOLD_SECONDS = 1.2
+
     # The live face outline must stay this many 128px-crop pixels away from
     # the crop border; otherwise the paste mask is cut by the crop edge.
     CANON_SAFE_MARGIN = 7.0
@@ -2149,17 +2164,35 @@ class FaceSwapEngine:
         self.hand_occlusion.submit(rgb_small, fw, fh, now)
         hand_alpha = self.hand_occlusion.latest()
 
-        # 2) Face landmarks in full-frame coordinates.
+        # 2) Face landmarks in full-frame coordinates.  Tracking mode is fast
+        #    but drops the face near a side profile; then retry with the
+        #    detector-only mesh, and if that also misses, keep the last known
+        #    landmarks for a short grace period so the swap does not blink off
+        #    the moment the head turns to the side.
         result = self.face_mesh.process(rgb_small)
-        if not result.multi_face_landmarks:
+        lm_list = result.multi_face_landmarks if result is not None else None
+        if not lm_list and self.face_mesh_static is not None:
+            try:
+                result_static = self.face_mesh_static.process(rgb_small)
+            except Exception:  # noqa: BLE001
+                result_static = None
+            if result_static is not None and result_static.multi_face_landmarks:
+                lm_list = result_static.multi_face_landmarks
+        held = False
+        if lm_list:
+            raw_pts = landmarks_to_points(lm_list[0].landmark, fw, fh)
+            self._last_face_time = now
+        elif self.last_pts is not None and (now - self._last_face_time) <= self.FACE_HOLD_SECONDS:
+            raw_pts = self.last_pts.copy()
+            held = True
+        else:
             self.smoother.reset()
             self.last_pts = None
             self._reset_profile_guard()
             return frame
 
-        raw_pts = landmarks_to_points(result.multi_face_landmarks[0].landmark, fw, fh)
         self.last_pts = raw_pts
-        pts = self.smoother.update(raw_pts)
+        pts = raw_pts if held else self.smoother.update(raw_pts)
         # Head-turn estimate (drives hair / hand matte placement and the
         # yaw-aware alignment).  The swap is never faded out for pose: it stays
         # visible when looking to the side.
@@ -2249,6 +2282,11 @@ class FaceSwapEngine:
     def close(self) -> None:
         try:
             self.face_mesh.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.face_mesh_static is not None:
+                self.face_mesh_static.close()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -2442,6 +2480,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fps_ema = 0.0
     proc_ms_ema = 0.0
     pending_cam_report: Optional[Tuple[int, int, int, int]] = None
+    last_err_log = -10.0
 
     try:
         while True:
@@ -2470,7 +2509,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if now - last_cfg_check > 0.15:
                 last_cfg_check = now
                 latest = load_config(config_path)
-                engine.apply_config(latest, now)
+                try:
+                    engine.apply_config(latest, now)
+                except Exception as exc:  # noqa: BLE001 - bad config must not kill the preview
+                    if now - last_err_log > 2.0:
+                        last_err_log = now
+                        print(f"[face_swap] Config update skipped ({type(exc).__name__}: {exc}).")
                 # Camera resolution / frame rate changes from the Settings tab
                 # are applied live by reopening the webcam, no restart needed.
                 req = camera_request(latest, args.camera)
@@ -2504,7 +2548,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         now = time.perf_counter()
 
             t0 = time.perf_counter()
-            output = engine.process(frame, now)
+            try:
+                output = engine.process(frame, now)
+            except Exception as exc:  # noqa: BLE001
+                # One bad frame (odd landmarks at a side angle, a transient
+                # compositing error) must never close the preview window:
+                # show the live frame for this frame and keep running.
+                output = frame
+                if now - last_err_log > 2.0:
+                    last_err_log = now
+                    print(f"[face_swap] Frame skipped ({type(exc).__name__}: {exc}); preview kept alive.")
             proc_ms = (time.perf_counter() - t0) * 1000.0
 
             dt = max(1e-4, now - last_time)
@@ -2526,7 +2579,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 show_debug = not show_debug
             if key == ord("r"):
                 latest = load_config(config_path)
-                engine.apply_config(latest, time.perf_counter(), force=True)
+                try:
+                    engine.apply_config(latest, time.perf_counter(), force=True)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[face_swap] Reload skipped ({type(exc).__name__}: {exc}).")
                 last_cfg_check = time.perf_counter()
     finally:
         print("[face_swap] Preview closed; releasing camera and exiting.")
