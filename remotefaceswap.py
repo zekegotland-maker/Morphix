@@ -2,6 +2,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -69,6 +70,96 @@ RESOLUTION_CHOICES = [
 FPS_CHOICES = ["15", "24", "30", "60"]
 CAMERA_CHOICES = ["0", "1", "2", "3"]
 CAMERA_DEFAULTS = {"width": 1280, "height": 720, "fps": 30, "camera_index": 0}
+
+
+def _list_pnp_cameras() -> List[str]:
+    """Windows cameras (Camera / Image class) in the order OpenCV's MSMF
+    backend opens them, e.g. ['Trust Webcam']."""
+    if os.name != "nt":
+        return []
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "Get-PnpDevice -Class Camera,Image -Status OK -ErrorAction SilentlyContinue "
+        "| Select-Object -ExpandProperty FriendlyName"
+    )
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, timeout=7, creationflags=flags,
+        )
+        out = proc.stdout.decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return []
+    names: List[str] = []
+    for line in out.splitlines():
+        name = line.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _list_directshow_cameras() -> List[str]:
+    """DirectShow capture filters in OpenCV's DirectShow index order
+    (64-bit registry view first, then the 32-bit view).  This is what finds
+    virtual cameras such as OBS Virtual Camera."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except Exception:  # noqa: BLE001
+        return []
+    key_path = r"SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance"
+    names: List[str] = []
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ | view)
+        except OSError:
+            continue
+        index = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(root, index)
+            except OSError:
+                break
+            index += 1
+            try:
+                with winreg.OpenKey(root, sub, 0, winreg.KEY_READ | view) as key:
+                    try:
+                        name = str(winreg.QueryValueEx(key, "FriendlyName")[0]).strip()
+                    except FileNotFoundError:
+                        name = ""
+            except OSError:
+                continue
+            names.append(name or "Camera")
+        try:
+            winreg.CloseKey(root)
+        except OSError:
+            pass
+    return names
+
+
+def list_camera_devices() -> List[Tuple[int, str]]:
+    """[(camera_index, name)] for the Settings 'Camera device' picker."""
+    pnp = _list_pnp_cameras()
+    ds = _list_directshow_cameras()
+    devices: List[Tuple[int, str]] = []
+    used = set()
+    for i, name in enumerate(pnp):
+        if i > 9:
+            break
+        devices.append((i, name))
+        used.add(i)
+    for i, name in enumerate(ds):
+        if i > 9:
+            break
+        if i in used:
+            continue
+        devices.append((i, name))
+        used.add(i)
+    if not devices:
+        devices = [(i, f"Camera {i}") for i in range(4)]
+    return devices
 
 
 def load_image_file(path: str) -> Optional[np.ndarray]:
@@ -613,7 +704,6 @@ class RemoteFaceSwapUI:
         for i, (key, label, values, combo_width) in enumerate((
             ("resolution", "Resolution", RESOLUTION_CHOICES, 13),
             ("fps", "Frame rate", FPS_CHOICES, 5),
-            ("camera_index", "Camera", CAMERA_CHOICES, 5),
         )):
             cell = tk.Frame(cam_row, bg=BG)
             cell.grid(row=0, column=i, sticky="w", padx=(0 if i == 0 else 18, 0))
@@ -628,6 +718,32 @@ class RemoteFaceSwapUI:
             )
             combo.pack(anchor="w")
             combo.bind("<<ComboboxSelected>>", lambda _e, k=key: self._on_camera_change(k))
+
+        # Camera device picker: named cameras (real webcam + virtual cameras
+        # like OBS Virtual Camera).  Picking one switches the webcam live.
+        self.camera_vars["camera_index"] = tk.StringVar(value=str(CAMERA_DEFAULTS["camera_index"]))
+        self._camera_devices: List[Tuple[int, str]] = []
+        self.camera_device_var = tk.StringVar(value="")
+        dev_cell = tk.Frame(cam_row, bg=BG)
+        dev_cell.grid(row=0, column=2, sticky="w", padx=(18, 0))
+        tk.Label(
+            dev_cell, text="Camera device", font=(FONT, 8), fg=MUTED, bg=BG, anchor="w",
+        ).pack(anchor="w", pady=(0, 3))
+        dev_line = tk.Frame(dev_cell, bg=BG)
+        dev_line.pack(anchor="w")
+        self.camera_device_combo = ttk.Combobox(
+            dev_line, textvariable=self.camera_device_var, values=[], state="readonly",
+            width=25, font=(FONT, 9),
+        )
+        self.camera_device_combo.pack(side=tk.LEFT)
+        self.camera_device_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_camera_device_pick()
+        )
+        FlatButton(
+            dev_line, "Rescan", self.refresh_camera_devices, style="secondary",
+            height=27, font=(FONT, 8), padx=9, canvas_bg=BG,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        self._load_camera_devices()
 
         for group_name, specs in SETTINGS_GROUPS:
             tk.Frame(body, bg=BORDER_SOFT, height=1).grid(row=row, column=0, sticky="ew", pady=(8, 8))
@@ -730,10 +846,66 @@ class RemoteFaceSwapUI:
                 "itself (a brief black flash is normal). Pick a size your webcam supports."
             )
 
+    def _load_camera_devices(self) -> None:
+        self._camera_devices = list_camera_devices()
+        self.camera_device_combo.configure(values=self._camera_device_labels())
+        self._sync_camera_device()
+
+    def refresh_camera_devices(self) -> None:
+        self._load_camera_devices()
+        names = ", ".join(name for _i, name in self._camera_devices)
+        self.hint_var.set(f"Found {len(self._camera_devices)} camera device(s): {names}.")
+        self.status_var.set("Camera list refreshed")
+
+    def _camera_device_labels(self) -> List[str]:
+        return [f"{idx} — {name}" for idx, name in self._camera_devices]
+
+    def _sync_camera_device(self) -> None:
+        try:
+            idx = int(float(self.camera_vars["camera_index"].get()))
+        except (TypeError, ValueError):
+            idx = int(CAMERA_DEFAULTS["camera_index"])
+        for dev_idx, name in self._camera_devices:
+            if dev_idx == idx:
+                label = f"{dev_idx} — {name}"
+                break
+        else:
+            label = f"{idx} — Camera {idx}"
+            self._camera_devices.append((idx, f"Camera {idx}"))
+            self._camera_devices.sort(key=lambda d: d[0])
+            self.camera_device_combo.configure(values=self._camera_device_labels())
+        self.camera_device_var.set(label)
+
+    def _on_camera_device_pick(self) -> None:
+        m = re.match(r"^\s*(\d+)\s*[—\-]", self.camera_device_var.get())
+        if not m:
+            return
+        idx = max(0, min(9, int(m.group(1))))
+        self.camera_vars["camera_index"].set(str(idx))
+        name = next((n for i, n in self._camera_devices if i == idx), f"Camera {idx}")
+        cfg = self._read_config()
+        cfg["camera_index"] = idx
+        cfg.setdefault("width", CAMERA_DEFAULTS["width"])
+        cfg.setdefault("height", CAMERA_DEFAULTS["height"])
+        cfg.setdefault("fps", CAMERA_DEFAULTS["fps"])
+        try:
+            self._write_config(cfg)
+        except OSError as exc:
+            messagebox.showerror("Error", f"Could not write config: {exc}")
+            return
+        self._sync_camera_device()
+        self.hint_var.set(
+            f"Camera device switched to {name} (camera {idx}). The preview reopens the webcam "
+            "live; if it stays on the old camera, that device could not be opened."
+        )
+        self.status_var.set(f"Camera device: {name} — switching webcam now")
+
     def _set_camera_values(self, width: int, height: int, fps: int, camera_index: int) -> None:
         self.camera_vars["resolution"].set(self._fmt_resolution(width, height))
         self.camera_vars["fps"].set(str(int(fps)))
         self.camera_vars["camera_index"].set(str(int(camera_index)))
+        if hasattr(self, "camera_device_combo"):
+            self._sync_camera_device()
 
     @staticmethod
     def _parse_resolution(text: str) -> Optional[Tuple[int, int]]:
