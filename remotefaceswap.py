@@ -162,6 +162,36 @@ def list_camera_devices() -> List[Tuple[int, str]]:
     return devices
 
 
+def stop_worker_processes() -> None:
+    """Stop the Face Swap webcam worker (obs_face_swap.py), which closes the
+    preview window and releases the camera."""
+    script = (
+        "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python' "
+        "-and $_.CommandLine -match 'obs_face_swap\\.py' } | ForEach-Object { "
+        "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    # Fallback: the pid the worker wrote into this folder at startup.
+    try:
+        with open(os.path.join(BASE_DIR, "worker.pid"), "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def load_image_file(path: str) -> Optional[np.ndarray]:
     """
     Robustly load jpg / png / webp / bmp / gif / tiff ... from any path,
@@ -528,10 +558,15 @@ class RemoteFaceSwapUI:
             header, text="Face Swap", font=(FONT, 15, "bold"), fg=TEXT, bg=BG, anchor="w",
         ).pack(side=tk.LEFT)
         self.state_text = tk.StringVar(value="Off")
+        self.close_button = FlatButton(
+            header, "Close App", self.close_app, style="secondary",
+            height=26, font=(FONT, 8), padx=10, canvas_bg=BG,
+        )
+        self.close_button.pack(side=tk.RIGHT, padx=(0, 12), pady=(2, 0))
         self.state_label = tk.Label(
             header, textvariable=self.state_text, font=(FONT, 9), fg=MUTED, bg=BG, anchor="e",
         )
-        self.state_label.pack(side=tk.RIGHT, pady=(4, 0))
+        self.state_label.pack(side=tk.RIGHT, padx=(0, 12), pady=(4, 0))
 
         # ------------------------------- Tabs --------------------------------- #
         self.notebook = TabBar(root, bg=BG)
@@ -660,6 +695,20 @@ class RemoteFaceSwapUI:
     def _set_status_dot(self, color: str) -> None:
         try:
             self._status_dot.itemconfigure(self._dot_id, fill=color)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close_app(self) -> None:
+        """Close both apps: stop the webcam worker (preview window, camera)
+        and then this remote window."""
+        try:
+            self.status_var.set("Closing Face Swap…")
+            self.root.update_idletasks()
+        except Exception:  # noqa: BLE001
+            pass
+        stop_worker_processes()
+        try:
+            self.root.destroy()
         except Exception:  # noqa: BLE001
             pass
 

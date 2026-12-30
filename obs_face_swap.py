@@ -104,6 +104,7 @@ from PIL import Image
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "swap_config.json"
+PID_FILE = BASE_DIR / "worker.pid"
 MODELS_DIR = Path(os.environ.get("FACE_SWAP_MODELS", BASE_DIR / "models"))
 
 INSWAPPER_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/inswapper_128.onnx"
@@ -2470,6 +2471,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     window_name = "Face Swap Preview"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(window_name, *preview_window_size(width, height))
+    try:
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
 
     print("[face_swap] Running. Keys: q quit, d debug/FPS overlay, r reload image/config.")
     print("[face_swap] 'Normal Face' / face switches from the remote controller fade smoothly.")
@@ -2591,6 +2596,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             cv2.destroyAllWindows()
         except cv2.error:
+            pass
+        try:
+            if PID_FILE.exists() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
             pass
     return 0
 
