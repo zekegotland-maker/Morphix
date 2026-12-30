@@ -181,13 +181,18 @@ def stop_worker_processes() -> None:
         pass
     # Fallback: the pid the worker wrote into this folder at startup.
     try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with open(os.path.join(BASE_DIR, "worker.pid"), "r", encoding="utf-8") as fh:
             pid = int(fh.read().strip())
-        subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
-            capture_output=True, timeout=8,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        info = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True, timeout=8, creationflags=flags,
+        ).stdout.decode("utf-8", "ignore").lower()
+        if "python" in info:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True, timeout=8, creationflags=flags,
+            )
     except Exception:  # noqa: BLE001
         pass
 
@@ -707,6 +712,10 @@ class RemoteFaceSwapUI:
         except Exception:  # noqa: BLE001
             pass
         stop_worker_processes()
+        try:
+            os.remove(os.path.join(BASE_DIR, "worker.pid"))
+        except OSError:
+            pass
         try:
             self.root.destroy()
         except Exception:  # noqa: BLE001
